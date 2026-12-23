@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 
 import '../constants/storage_constants.dart';
 import '../types.dart';
+import 'helper_queue.dart';
 
 /// Reads the folders of the local disk, each call in a short helper isolate,
 /// so the event loop does not wait for a big folder.
@@ -17,6 +18,9 @@ import '../types.dart';
 /// The reader goes to the helper isolate with each call, so it holds only
 /// plain values.
 class LocalFolderReader {
+  /// Shared by all disks of this isolate.
+  static final HelperQueue helpers = HelperQueue(2);
+
   /// Absolute root folder of the disk. Keys are relative to it.
   final String root;
 
@@ -27,34 +31,49 @@ class LocalFolderReader {
 
   /// Everything directly in [path].
   Future<List<FileSystemEntity>> children(String path) {
-    return Isolate.run(() => Directory(path).listSync());
+    return _inHelper(() => Directory(path).listSync());
   }
 
   /// The files under [path], and with [recursive] false also its folders,
   /// in the order of the file system.
   Future<List<DriveEntry>> entries(String path, {required bool recursive}) {
-    return Isolate.run(() => _entries(path, recursive));
+    return _inHelper(() => _entries(path, recursive));
   }
 
   /// The [limit] keys from [offset] of the files under [path], in key order,
   /// and true when there are more.
   Future<(List<String>, bool)> page(String path, int offset, int limit) {
-    return Isolate.run(() => _page(path, offset, limit));
+    return _inHelper(() => _page(path, offset, limit));
+  }
+
+  Future<T> _inHelper<T>(T Function() read) {
+    return helpers.run(() => Isolate.run(read));
   }
 
   List<DriveEntry> _entries(String path, bool recursive) {
     List<DriveEntry> entries = <DriveEntry>[];
+    _collect(path, recursive, entries);
+    return entries;
+  }
+
+  /// One folder at a time, so the memory does not hold an object for every
+  /// entry of the tree. A sub folder is read when it is found: the order of
+  /// `listSync(recursive: true)`.
+  void _collect(String path, bool recursive, List<DriveEntry> entries) {
     for (FileSystemEntity entity in Directory(
       path,
-    ).listSync(recursive: recursive, followLinks: false)) {
+    ).listSync(followLinks: false)) {
       if (entity is File) {
         if (_isTempFile(entity.path)) continue;
         entries.add(DriveFile(_key(entity.path)));
-      } else if (entity is Directory && !recursive) {
-        entries.add(DriveDirectory(_key(entity.path)));
+      } else if (entity is Directory) {
+        if (recursive) {
+          _collect(entity.path, recursive, entries);
+        } else {
+          entries.add(DriveDirectory(_key(entity.path)));
+        }
       }
     }
-    return entries;
   }
 
   /// The walk stops after the page. So an early page does not read the
