@@ -13,6 +13,7 @@ import '../exceptions.dart';
 import '../key_normalizer.dart';
 import '../types.dart';
 import 'listing.dart';
+import 'local_folder_reader.dart';
 import 'local_url_signer.dart';
 
 /// Settings for [LocalDriver].
@@ -619,14 +620,14 @@ class LocalDriver implements DriverContract {
     }
   }
 
-  /// True for a temp file of [_tempFile]. A crash can leave one behind.
-  /// Only checked with [LocalDriverConfig.atomicWrites] or
+  /// A temp file of [_tempFile] can stay after a crash. It is hidden only
+  /// with [LocalDriverConfig.atomicWrites] or
   /// [LocalDriverConfig.permissions] (a copy uses a temp file there), so
   /// other disks list every file like 3.0.1.
-  bool _isTempFile(String path) {
-    return (config.atomicWrites || _modes != null) &&
-        p.basename(path).endsWith(StorageConstants.localTempSuffix);
-  }
+  late final LocalFolderReader _folders = LocalFolderReader(
+    root,
+    hideTemp: config.atomicWrites || _modes != null,
+  );
 
   @override
   Future<void> copy(
@@ -742,7 +743,7 @@ class LocalDriver implements DriverContract {
       return;
     }
     // Keep the root folder itself, delete what is inside.
-    await for (FileSystemEntity entity in directory.list()) {
+    for (FileSystemEntity entity in await _folders.children(directory.path)) {
       await _io(prefix, entity.delete(recursive: true));
     }
   }
@@ -750,27 +751,17 @@ class LocalDriver implements DriverContract {
   @override
   Future<ListResult> listAll(String prefix, ListOptions options) async {
     Directory directory = Directory(pathFor(prefix));
-    List<DriveEntry> entries = <DriveEntry>[];
     if (!await directory.exists()) {
-      return ListResult(entries);
+      return ListResult(<DriveEntry>[]);
     }
     int? limit = options.limit;
     if (options.recursive && limit != null) {
       return _listPage(directory, options, limit);
     }
-    Stream<FileSystemEntity> items = directory.list(
+    List<DriveEntry> entries = await _folders.entries(
+      directory.path,
       recursive: options.recursive,
-      followLinks: false,
     );
-    await for (FileSystemEntity entity in items) {
-      String key = p.split(p.relative(entity.path, from: root)).join('/');
-      if (entity is File) {
-        if (_isTempFile(entity.path)) continue;
-        entries.add(DriveFile(key));
-      } else if (entity is Directory && !options.recursive) {
-        entries.add(DriveDirectory(key));
-      }
-    }
     return _listing.paginate(entries, options);
   }
 
@@ -786,57 +777,13 @@ class LocalDriver implements DriverContract {
     // ponytail: page N still walks the N-1 pages before it. A key as
     // token would skip them, but old offset tokens must keep working.
     int offset = int.tryParse(options.paginationToken ?? '') ?? 0;
-    int end = offset + limit;
-    int index = 0;
-    List<DriveEntry> entries = <DriveEntry>[];
-    await for (String key in _sortedKeys(directory)) {
-      if (index >= end) {
-        return ListResult(entries, paginationToken: '$end');
-      }
-      if (index >= offset) {
-        entries.add(DriveFile(key));
-      }
-      index++;
-    }
-    return ListResult(entries);
-  }
-
-  /// Keys of the files under [directory], in key order. One folder is
-  /// read at a time. A folder sorts as its name plus `/`, because all its
-  /// keys start with that: so `a-b` comes before the keys in `a/`.
-  Stream<String> _sortedKeys(Directory directory) async* {
-    List<_Child> children = <_Child>[];
-    await for (FileSystemEntity entity in directory.list(followLinks: false)) {
-      String name = p.basename(entity.path);
-      if (entity is File) {
-        if (!_isTempFile(entity.path)) {
-          children.add(_Child(name, entity.path, folder: false));
-        }
-      } else if (entity is Directory) {
-        children.add(_Child('$name/', entity.path, folder: true));
-      }
-    }
-    children.sort(_Child.compare);
-    for (_Child child in children) {
-      if (child.folder) {
-        yield* _sortedKeys(Directory(child.path));
-      } else {
-        yield p.split(p.relative(child.path, from: root)).join('/');
-      }
-    }
-  }
-}
-
-/// A file or folder in one folder, for [LocalDriver._sortedKeys].
-class _Child {
-  /// The name, with `/` at the end for a folder.
-  final String sortName;
-  final String path;
-  final bool folder;
-
-  const _Child(this.sortName, this.path, {required this.folder});
-
-  static int compare(_Child a, _Child b) {
-    return a.sortName.compareTo(b.sortName);
+    var (List<String> keys, bool more) = await _folders.page(
+      directory.path,
+      offset,
+      limit,
+    );
+    return ListResult(<DriveEntry>[
+      for (String key in keys) DriveFile(key),
+    ], paginationToken: more ? '${offset + limit}' : null);
   }
 }
