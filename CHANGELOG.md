@@ -1,4 +1,4 @@
-## Unreleased
+## 3.3.0
 
 - Fixed: the Dart VM can crash when an isolate stops while the local disk reads a folder in `listAll` or `deleteAll`. The disk now reads the folder in a short helper isolate, with a maximum of 2 helpers at a time. The results do not change.
 - Changed: the package accepts `dox_http_client` 0.1.0.
